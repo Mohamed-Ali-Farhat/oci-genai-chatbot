@@ -24,3 +24,6 @@ env/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local RAG index (rebuilt with `python ingest.py`)
+.vectorstore/
