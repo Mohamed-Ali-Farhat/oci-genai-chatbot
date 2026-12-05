@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import oci
@@ -10,6 +11,7 @@ from oci.generative_ai_inference import models as m
 
 from config import Settings
 from oci_client import ChatbotError, OCIChatClient
+from rag import Chunk, Hit
 
 
 def make_settings(model_id: str = "meta.llama-3.3-70b-instruct") -> Settings:
@@ -17,10 +19,12 @@ def make_settings(model_id: str = "meta.llama-3.3-70b-instruct") -> Settings:
         compartment_id="ocid1.compartment.oc1..test",
         region="us-chicago-1",
         model_id=model_id,
+        embed_model_id="cohere.embed-v4.0",
         oci_config_file="~/.oci/config",
         oci_profile="DEFAULT",
         endpoint="https://inference.generativeai.us-chicago-1.oci.oraclecloud.com",
         system_prompt="Be nice.",
+        vector_store_dir=Path("unused"),
     )
 
 
@@ -107,3 +111,39 @@ def test_service_error_becomes_friendly_error():
 def test_history_must_end_with_user():
     with pytest.raises(ChatbotError):
         OCIChatClient(make_settings(), client=MagicMock()).chat(HISTORY[:2])
+
+
+def test_rag_context_is_added_to_system_prompt():
+    fake = MagicMock()
+    fake.chat.return_value = generic_result("Three days [1].")
+    hit = Hit(Chunk("id1", "handbook.md", None, "Remote work up to three days."), 0.9)
+    OCIChatClient(make_settings(), client=fake).chat(HISTORY, system_prompt="Be nice.", hits=[hit])
+
+    system = fake.chat.call_args.args[0].chat_request.messages[0].content[0].text
+    assert system.startswith("Be nice.")
+    assert "[1] (source: handbook.md)" in system
+    assert "Remote work up to three days." in system
+
+
+def test_embed_documents_batches_requests_of_96():
+    fake = MagicMock()
+
+    def embed(details):
+        resp = MagicMock()
+        resp.data = m.EmbedTextResult(embeddings=[[1.0, 0.0, 0.0]] * len(details.inputs))
+        return resp
+
+    fake.embed_text.side_effect = embed
+    client = OCIChatClient(make_settings(), client=fake)
+    vectors = client.embed_documents([f"text {i}" for i in range(200)])
+
+    assert vectors.shape == (200, 3)
+    sizes = [len(c.args[0].inputs) for c in fake.embed_text.call_args_list]
+    assert sizes == [96, 96, 8]
+    first = fake.embed_text.call_args_list[0].args[0]
+    assert first.serving_mode.model_id == "cohere.embed-v4.0"
+    assert first.input_type == "SEARCH_DOCUMENT"
+    assert first.truncate == "END"
+
+    client.embed_query("hello")
+    assert fake.embed_text.call_args.args[0].input_type == "SEARCH_QUERY"
